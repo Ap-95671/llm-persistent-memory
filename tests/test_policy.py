@@ -47,3 +47,60 @@ def test_mem0_preserves_inference_and_scope():
         def search(self,*a,**k):return k
     b=Mem0Baseline(Fake());assert b.ingest([],"alice")=={"user_id":"alice","infer":True}
     assert b.retrieve("theme","alice",3)=={"user_id":"alice","limit":3}
+
+
+@pytest.mark.parametrize("operation", ["update", "purge"])
+def test_concurrent_refresh_survives(store, tmp_path, monkeypatch, operation):
+    """Force a second connection to refresh between the read and the write."""
+    import sqlite3
+    from contextlib import closing
+
+    later = NOW + timedelta(hours=2)
+    store.adjudicate(candidate(expires_at=later), now=NOW)
+    newest = candidate(observed_at=later, text="newest")
+    decode = store.decode
+    with closing(MemoryStore(tmp_path / "memory.db")) as other:
+        other.db.execute("PRAGMA busy_timeout=0")
+        attempts = []
+
+        def refresh(payload):
+            try:
+                attempts.append(other.adjudicate(newest, now=later).action)
+            except sqlite3.OperationalError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                attempts.append("busy")
+            return decode(payload)
+
+        monkeypatch.setattr(store, "decode", refresh)
+        if operation == "update":
+            store.adjudicate(candidate(observed_at=NOW + timedelta(hours=1)), now=later)
+        else:
+            store.purge_expired(now=later)
+        assert len(attempts) == 1
+        if attempts == ["busy"]:
+            assert other.adjudicate(newest, now=later).action in {"retain", "update"}
+        assert other.retrieve("alice", "theme", "personalization", now=later) == [newest]
+
+
+def test_failed_purge_rolls_back_and_releases_writer(store, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    for key in ("a", "b"):
+        store.adjudicate(candidate(key=key), now=NOW)
+    decode = store.decode
+    calls = 0
+
+    def fail_second(payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("invalid payload")
+        return decode(payload)
+
+    monkeypatch.setattr(store, "decode", fail_second)
+    with pytest.raises(ValueError, match="invalid payload"):
+        store.purge_expired(now=NOW + timedelta(days=11))
+    with closing(MemoryStore(tmp_path / "memory.db")) as other:
+        assert len(other.retrieve("alice", "theme", "personalization", now=NOW)) == 2
+        other.purge_expired(now=NOW + timedelta(days=11))
+        assert not other.retrieve("alice", "theme", "personalization", now=NOW)
