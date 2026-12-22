@@ -24,6 +24,8 @@ class MemoryStore:
         reason = self.policy.check(c, now)
         if reason: return Decision("reject", reason)
         with self.db:
+            # sqlite3 normally starts the write transaction only after this read.
+            self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute("SELECT payload FROM memory WHERE owner=? AND key=?", (c.owner,c.key)).fetchone()
             if row and self.decode(row[0]).observed_at >= c.observed_at:
                 return Decision("reject", "duplicate or stale observation")
@@ -45,6 +47,8 @@ class MemoryStore:
     def purge_expired(self, *, now: datetime):
         # Functional deletion only: SQLite journals/backups may retain bytes.
         with self.db:
+            # Keep a refresh from replacing a row between inspection and deletion.
+            self.db.execute("BEGIN IMMEDIATE")
             rows = self.db.execute("SELECT owner,key,payload FROM memory").fetchall()
             for owner,key,payload in rows:
                 if self.decode(payload).expires_at <= now:
